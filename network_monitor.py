@@ -853,6 +853,7 @@ class State:
         self.counts = {"wan_sent": 0, "wan_recv": 0, "lan_sent": 0, "lan_recv": 0,
                        "extra_sent": 0, "extra_recv": 0}
         self._lan_ok = self._wan_ok = self._extra_ok = None
+        self.wan_tcp_ok = None  # WAN TCP:443 cross-check; None = unknown/n.a.
         self._signal_warned = False
         self.last_score = None  # latest connection score (set by the GUI refresh)
 
@@ -1084,11 +1085,18 @@ class Collector(threading.Thread):
             self._flush_outages(st)
 
             # cross-check: when ICMP to WAN fails but LAN is fine, try TCP:443
-            # (rate-limited) so ICMP-blocking networks don't read as fully down
+            # (rate-limited) so ICMP-blocking networks don't read as fully down.
+            # The result is stored in st.wan_tcp_ok and feeds the status pill.
+            if wan_rtt is not None and st.wan_tcp_ok is not None:
+                with st.lock:
+                    st.wan_tcp_ok = None  # ICMP answers again — cross-check n/a
             if wan_rtt is None and lan_rtt is not None and self._wan_ip \
                     and time.time() - self._last_tcp_check > 60:
                 self._last_tcp_check = time.time()
-                if tcp_probe(self._wan_ip):
+                tcp_ok = tcp_probe(self._wan_ip)
+                with st.lock:
+                    st.wan_tcp_ok = tcp_ok is not None
+                if tcp_ok:
                     st.add_event(f"{self.wan_host}: ICMP failed but TCP:443 reachable "
                                  "— ICMP may be blocked/deprioritized", "warn")
 
@@ -1328,6 +1336,113 @@ class Collector(threading.Thread):
 
 
 # ---------------------------------------------------------------------------
+# Persisted settings (probe targets remembered across restarts)
+# ---------------------------------------------------------------------------
+
+SETTINGS_FILE = "settings.json"  # lives in the logs dir, next to the CSVs
+DEFAULT_SETTINGS = {
+    "wan_host": "1.1.1.1",
+    "extra_host": None,       # None = no custom target
+    "extra_tcp_port": 443,    # 0 = TCP cross-check off
+    "dns_server": "auto",     # 'auto' = system DNS
+}
+
+
+def sanitize_settings(raw) -> dict:
+    """Validate/coerce a settings dict; anything wrong falls back to defaults."""
+    out = dict(DEFAULT_SETTINGS)
+    if not isinstance(raw, dict):
+        return out
+    wan = raw.get("wan_host")
+    if isinstance(wan, str) and wan.strip():
+        out["wan_host"] = wan.strip()
+    extra = raw.get("extra_host")
+    if isinstance(extra, str) and extra.strip():
+        out["extra_host"] = extra.strip()
+    port = raw.get("extra_tcp_port")
+    if isinstance(port, int) and not isinstance(port, bool) and 0 <= port <= 65535:
+        out["extra_tcp_port"] = port
+    dns = raw.get("dns_server")
+    if isinstance(dns, str) and dns.strip():
+        out["dns_server"] = dns.strip()
+    return out
+
+
+def effective_settings(cli: dict, saved: dict) -> dict:
+    """Merge probe-target settings: an explicitly-given CLI flag wins, then
+    the saved settings.json value, then the built-in default. cli values are
+    None when the flag was omitted (argparse defaults are None for these)."""
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update(sanitize_settings(saved))
+    for key, val in cli.items():
+        if key in merged and val is not None:
+            merged[key] = val
+    return sanitize_settings(merged)
+
+
+def merge_dirty(saved: dict, dirty: dict) -> dict:
+    """Overlay only the user-applied ('dirty') fields onto the saved settings.
+    Keys absent from dirty are preserved from saved untouched; an empty dirty
+    dict leaves saved unchanged (returned as a copy). Unknown keys (not part
+    of the settings schema) are ignored."""
+    merged = dict(saved)
+    for key, val in (dirty or {}).items():
+        if key in DEFAULT_SETTINGS:
+            merged[key] = val
+    return merged
+
+
+def initial_dns_state(effective_dns) -> str | None:
+    """Startup value for State.dns_server derived from the effective
+    dns_server setting. An explicit server is used directly (mirroring the
+    GUI apply path, but without emitting an event); 'auto' returns None so
+    the system resolver is picked up on the first tick as before."""
+    if isinstance(effective_dns, str) and effective_dns.strip() \
+            and effective_dns.strip() != "auto":
+        return effective_dns.strip()
+    return None
+
+
+def load_settings(dir_path: str | None = None) -> dict:
+    """Read settings.json (from dir_path or the default logs dir).
+    Missing/corrupt/unreadable file -> defaults; never raises."""
+    try:
+        path = os.path.join(dir_path or Collector._logs_dir(), SETTINGS_FILE)
+        with open(path, "r", encoding="utf-8") as f:
+            return sanitize_settings(json.load(f))
+    except FileNotFoundError:
+        return dict(DEFAULT_SETTINGS)
+    except Exception as e:
+        print(f"warning: could not read {SETTINGS_FILE}: {e}", file=sys.stderr)
+        return dict(DEFAULT_SETTINGS)
+
+
+def save_settings(settings: dict, dir_path: str | None = None) -> bool:
+    """Atomically write sanitized settings.json (temp file + os.replace).
+    Returns True on success, False on any I/O problem — never raises."""
+    try:
+        d = dir_path or Collector._logs_dir()
+        # Unique temp file per write: concurrent instances never share (or
+        # clobber) each other's staging file before the atomic replace.
+        tmp = os.path.join(d, f"{SETTINGS_FILE}.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(sanitize_settings(settings), f, indent=2)
+                f.write("\n")
+            os.replace(tmp, os.path.join(d, SETTINGS_FILE))
+        finally:
+            if os.path.exists(tmp):  # failed write — clean up the temp file
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        return True
+    except Exception as e:
+        print(f"warning: could not save {SETTINGS_FILE}: {e}", file=sys.stderr)
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
 
@@ -1350,8 +1465,53 @@ STATUS_STYLES = {
     "NO INTERNET":  (YELLOW, "● NO INTERNET"),
     "NO ROUTER":    (YELLOW, "● NO ROUTER"),
     "OFFLINE":      (RED,    "● OFFLINE"),
+    "DNS PROBLEM":  (PURPLE, "● DNS PROBLEM"),  # matches the DNS graph color
     "STARTING":     (MUTED,  "● STARTING…"),
 }
+
+
+def status_key(lan_ok, wan_ok, wan_tcp_ok, dns_failing):
+    """Decision table for the connection-status pill (shared by the GUI's
+    Dashboard._update and headless mode).
+
+    lan_ok / wan_ok are tri-state: True, False, or None (no samples yet).
+    wan_tcp_ok: result of the rate-limited TCP:443 cross-check to the WAN
+    host (None = unknown / not applicable). dns_failing: recent DNS probes
+    all failed. The full decision table is exercised in tests_status.py.
+    """
+    if lan_ok is None and wan_ok is None:
+        return "STARTING"
+    if lan_ok and wan_ok:
+        return "DNS PROBLEM" if dns_failing else "ONLINE"
+    if lan_ok:
+        return "NO INTERNET"
+    if wan_ok:
+        return "NO ROUTER"  # internet reachable, gateway not (e.g. VPN)
+    return "OFFLINE"
+
+
+def status_reason(key: str, wan_tcp_ok=None) -> str:
+    """Short human-readable reason line shown under the status pill."""
+    if key == "NO INTERNET":
+        if wan_tcp_ok:
+            return "router OK · WAN ICMP down · TCP 443 OK — ICMP may be blocked"
+        if wan_tcp_ok is False:
+            return "router OK · WAN ICMP down · TCP 443 down"
+        return "router OK · WAN unreachable"
+    return {
+        "STARTING":     "waiting for first probe…",
+        "ONLINE":       "router OK · WAN ICMP OK",
+        "DNS PROBLEM":  "router OK · WAN OK but DNS failing",
+        "NO ROUTER":    "WAN OK · router unreachable",
+        "OFFLINE":      "router and WAN both unreachable — link down?",
+    }[key]
+
+
+def dns_failing(samples, n: int = 3) -> bool:
+    """True when the last n DNS probes all failed (needs at least n samples
+    so one lost UDP reply doesn't flap the status)."""
+    samples = list(samples)  # accept any sequence (e.g. deque, which can't slice)
+    return len(samples) >= n and all(s.v is None for s in samples[-n:])
 
 
 def blend(c1: str, c2: str, t: float) -> str:
@@ -1598,6 +1758,7 @@ class Dashboard(tk.Tk):
             pass
         super().__init__()
         self.state, self.collector = state, collector
+        self._dirty_settings = {}  # fields applied in this session, not yet saved
         self.title("Network Monitor")
         self.configure(bg=BG)
         self.geometry("1280x820")
@@ -1640,9 +1801,14 @@ class Dashboard(tk.Tk):
         tk.Label(bar, text="NETWORK MONITOR", bg=PANEL, fg=TEXT,
                  font=self.fonts["title"]).pack(side="left")
 
-        self.status_lbl = tk.Label(bar, text=STATUS_STYLES["STARTING"][1], bg=PANEL,
+        pillbox = tk.Frame(bar, bg=PANEL)
+        pillbox.pack(side="left", padx=18)
+        self.status_lbl = tk.Label(pillbox, text=STATUS_STYLES["STARTING"][1], bg=PANEL,
                                    fg=MUTED, font=self.fonts["title"])
-        self.status_lbl.pack(side="left", padx=18)
+        self.status_lbl.pack(side="top", anchor="w")
+        self.status_reason_lbl = tk.Label(pillbox, text="", bg=PANEL, fg=MUTED,
+                                          font=self.fonts["tiny"])
+        self.status_reason_lbl.pack(side="top", anchor="w")
 
         self.wifi_lbl = tk.Label(bar, text="", bg=PANEL, fg=MUTED, font=self.fonts["tiny"],
                                  justify="right")
@@ -1684,6 +1850,10 @@ class Dashboard(tk.Tk):
         if not self.collector.set_targets(self.wan_var.get(),
                                           self.extra_var.get().strip() or None):
             self.state.add_event("WAN target cannot be empty", "warn")
+            return
+        self._dirty_settings["wan_host"] = self.collector.wan_host
+        self._dirty_settings["extra_host"] = self.collector.extra_host
+        self._persist_settings()
 
     def _apply_extra_tcp(self):
         raw = (self.extra_tcp_var.get() or "").strip()
@@ -1700,9 +1870,27 @@ class Dashboard(tk.Tk):
             self.state.add_event("TCP check port must be 0–65535", "warn")
             return
         self.extra_tcp_var.set(str(port) if port else "")
+        self._dirty_settings["extra_tcp_port"] = self.collector.extra_tcp_port
+        self._persist_settings()
 
     def _apply_dns(self):
         self.collector.set_dns(self.dns_var.get())
+        self._dirty_settings["dns_server"] = self.collector.dns_server
+        self._persist_settings()
+
+    def _persist_settings(self):
+        """Write the user-applied probe targets to settings.json (best effort;
+        failures surface in the event log, never as a crash). Only fields the
+        user applied in THIS session are persisted: they are merged over the
+        current settings.json so a second instance's newer save (or CLI-level
+        changes) is not clobbered. Nothing applied -> nothing written."""
+        if not self._dirty_settings:
+            return
+        dirty, self._dirty_settings = self._dirty_settings, {}
+        merged = merge_dirty(load_settings(), dirty)
+        if not save_settings(merged):
+            self._dirty_settings.update(dirty)  # retry on the next close/apply
+            self.state.add_event("Could not save settings.json", "warn")
 
     # ---- stat cards ----
 
@@ -2203,20 +2391,14 @@ class Dashboard(tk.Tk):
                  f"server {shown_dns or '…'}")
 
         # --- status pill ---
-        lan_ok = bool(lan) and lan[-1].v is not None
-        wan_ok = bool(wan) and wan[-1].v is not None
-        if not wan and not lan:
-            key = "STARTING"
-        elif lan_ok and wan_ok:
-            key = "ONLINE"
-        elif lan_ok:
-            key = "NO INTERNET"
-        elif wan_ok:
-            key = "NO ROUTER"  # internet reachable, gateway not (e.g. VPN)
-        else:
-            key = "OFFLINE"
+        lan_ok = None if not lan else lan[-1].v is not None
+        wan_ok = None if not wan else wan[-1].v is not None
+        with st.lock:
+            wan_tcp_ok = st.wan_tcp_ok
+        key = status_key(lan_ok, wan_ok, wan_tcp_ok, dns_failing(dns))
         color, label = STATUS_STYLES[key]
         self.status_lbl.config(text=label, fg=color)
+        self.status_reason_lbl.config(text=status_reason(key, wan_tcp_ok), fg=MUTED)
 
         # --- wifi header ---
         if wifi:
@@ -2269,6 +2451,7 @@ class Dashboard(tk.Tk):
             self.log.config(state="disabled")
 
     def _on_close(self):
+        self._persist_settings()
         self.collector.stop_flag.set()
         self.collector.stop_logging()
         self.collector.finalize_outages()
@@ -2329,26 +2512,36 @@ def headless(state: State, collector: Collector, seconds: float = 5.0):
                         f", p50 {pctl(vals, .5):.1f}, p95 {pctl(vals, .95):.1f} ms"
             print(f"{name}: {len(deq)} samples, {len(vals)} ok{extra}")
         print("gateway:", state.gateway, "| wifi:", state.wifi)
-        for e in state.events:
-            print(f"  [{e.t}] {e.v[0]}")
+        lan_ok = None if not state.lan else state.lan[-1].v is not None
+        wan_ok = None if not state.wan else state.wan[-1].v is not None
+        wan_tcp_ok = state.wan_tcp_ok
+        dns_bad = dns_failing(state.dns)
+    key = status_key(lan_ok, wan_ok, wan_tcp_ok, dns_bad)
+    print(f"status: {key} — {status_reason(key, wan_tcp_ok)}")
+    for e in state.events:
+        print(f"  [{e.t}] {e.v[0]}")
 
 
 def main():
     ap = argparse.ArgumentParser(description="WiFi / Network Monitor")
     ap.add_argument("--interval", type=float, default=1.0, help="probe interval seconds")
     ap.add_argument("--window", type=int, default=300, help="history window (samples)")
-    ap.add_argument("--wan", default="1.1.1.1", help="WAN probe host (IP or hostname)")
+    ap.add_argument("--wan", default=None,
+                    help="WAN probe host (IP or hostname; default: last saved "
+                         "or 1.1.1.1)")
     ap.add_argument("--extra", default=None,
                     help="optional custom probe target (IP or hostname, "
                          "e.g. an internal routed hop)")
-    ap.add_argument("--extra-tcp-port", type=int, default=443,
+    ap.add_argument("--extra-tcp-port", type=int, default=None,
                     help="TCP port for the custom-target cross-check probe "
+                         "(default: last saved or 443). "
                          "(0 = disable; default 443). When ICMP to the custom "
                          "target fails, a TCP connect distinguishes 'host "
                          "down' from 'ICMP blocked/rate-limited'; the result "
                          "is logged to the extra_tcp_ms CSV column")
-    ap.add_argument("--dns-server", default="auto",
-                    help="DNS probe server ('auto' = use system DNS)")
+    ap.add_argument("--dns-server", default=None,
+                    help="DNS probe server ('auto' = use system DNS; "
+                         "default: last saved or auto)")
     ap.add_argument("--dns-name", default="www.google.com", help="DNS probe name")
     ap.add_argument("--no-gui", action="store_true", help="headless diagnostic mode")
     ap.add_argument("--duration", type=float, default=5.0, metavar="SECONDS",
@@ -2383,11 +2576,12 @@ def main():
                          "script, falling back to ~/NetworkMonitorLogs)")
     args = ap.parse_args()
 
-    if not (0 <= args.extra_tcp_port <= 65535):
+    if args.extra_tcp_port is not None and not (0 <= args.extra_tcp_port <= 65535):
         ap.error("--extra-tcp-port must be 0–65535")
 
     if args.mtu is not None:
-        cli_mtu_probe(args.mtu or get_default_gateway() or args.wan)
+        cli_mtu_probe(args.mtu or get_default_gateway()
+                      or args.wan or DEFAULT_SETTINGS["wan_host"])
         return
 
     if args.serve:
@@ -2399,9 +2593,22 @@ def main():
                       mbps=args.load_mbps, rude=args.rude, rude_port=args.rude_port)
         return
 
+    # Merge persisted probe targets: an explicitly-given CLI flag wins, then
+    # whatever the user last set through the GUI (settings.json), then the
+    # built-in defaults. Applies to GUI and headless runs alike.
+    eff = effective_settings(
+        {"wan_host": args.wan, "extra_host": args.extra,
+         "extra_tcp_port": args.extra_tcp_port, "dns_server": args.dns_server},
+        load_settings())
+
     state = State(args.window)
-    collector = Collector(state, args.interval, args.wan, args.dns_server,
-                          args.dns_name, args.extra, args.extra_tcp_port)
+    collector = Collector(state, args.interval, eff["wan_host"], eff["dns_server"],
+                          args.dns_name, eff["extra_host"], eff["extra_tcp_port"])
+    # Restore an explicit (non-'auto') saved DNS target into the state so the
+    # dns_server CSV column is populated from the first row — same effect as
+    # applying it in the GUI, but without emitting an event. The 'auto' path
+    # is unchanged (system DNS resolves on the first tick).
+    state.dns_server = initial_dns_state(eff["dns_server"])
 
     if args.log:
         path = collector.start_logging(args.log_dir)
